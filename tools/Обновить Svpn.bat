@@ -17,10 +17,17 @@ def msg(text, err=False):
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache",
-                                               "User-Agent": "Svpn-fix"})
-    with urllib.request.urlopen(req, timeout=180) as r:
-        return r.read()
+    err = None
+    for proxy in (None, "http://127.0.0.1:10877"):    # напрямую, не вышло — через VPN
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache",
+                                                   "User-Agent": "Svpn-fix"})
+        h = urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})
+        try:
+            with urllib.request.build_opener(h).open(req, timeout=60) as r:
+                return r.read()
+        except Exception as e:
+            err = err or e
+    raise err
 
 
 def sha(b):
