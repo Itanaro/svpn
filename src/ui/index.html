@@ -425,11 +425,19 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
 .verdict { margin: 10px 0 6px; color: var(--ink-2); font-size: 13px; }
 .verdict.good b { color: var(--ok); }
 .verdict.bad { color: var(--warn); }
-.srv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; padding: 11px 0; border-top: 1px solid var(--line); }
+.srv { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 5px 10px; align-items: center;
+  width: 100%; padding: 11px 10px; border: 0; border-top: 1px solid var(--line); border-radius: 0;
+  background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.srv:hover { background: var(--hover); }
+.srv[aria-checked="true"] { background: var(--brand-soft); border-radius: 12px; border-top-color: transparent; }
+.srv[aria-checked="true"] + .srv { border-top-color: transparent; }
+.srv .dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--ink-3); }
+.srv[aria-checked="true"] .dot { border: 5px solid var(--brand); }
 .srv .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srv .meta { color: var(--ink-3); font-size: 12.5px; text-align: right; white-space: nowrap; }
-.srv .svc { grid-column: 1 / -1; display: flex; gap: 5px; flex-wrap: wrap; }
+.srv .svc { grid-column: 2 / -1; display: flex; gap: 5px; flex-wrap: wrap; }
 .srv.dead .nm { color: var(--ink-3); font-weight: 400; }
+.verdict.pin { color: var(--ink); }
 .tag { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--ink-2); }
 .tag.yes { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 32%, transparent); background: color-mix(in srgb, var(--ok) 8%, transparent); }
 .tag.no { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 32%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
@@ -585,9 +593,10 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
     </div>
 
     <div class="block">
-      <div class="line"><h2>Серверы</h2><button class="btn" id="checkNodes">Проверить серверы</button></div>
+      <div class="line"><div><h2>Серверы</h2><div class="hint">Щёлкни сервер — и всё пойдёт через него. «Авто» — Svpn выбирает сам</div></div><button class="btn" id="checkNodes">Проверить серверы</button></div>
       <p class="verdict" id="verdict"></p>
-      <div id="servers"></div>
+      <p class="verdict pin" id="pinNote" hidden></p>
+      <div id="servers" role="radiogroup" aria-label="Через какой сервер идти"></div>
     </div>
 
     <div class="block">
@@ -688,6 +697,10 @@ function renderHero(st) {
   } else if (st.health === 'ok') {
     $('title').textContent = 'Svpn работает';
     $('subtitle').innerHTML = `${sites} ${plural(sites,'сайт','сайта','сайтов')} и ${apps} ${plural(apps,'программа','программы','программ')} идут через VPN, остальное — напрямую.`;
+    const p = st.pin;
+    if (p) $('subtitle').innerHTML += p.gone ? ' Выбранного сервера больше нет в подписке, работает «Авто».'
+      : p.lost ? ` Сервер <b>${esc(p.name)}</b> не отвечает, пока иду через другие.`
+      : ` Сервер: <b>${esc(p.name)}</b>.`;
   } else if (st.health === 'starting') {
     $('title').textContent = 'Svpn запускается';
     $('subtitle').textContent = 'Подключаюсь к серверам, это до минуты.';
@@ -713,17 +726,34 @@ function renderServers(st) {
   else if (!eu.length) { v.className = 'verdict bad';
     v.textContent = `Работает ${alive.length} из ${sv.length}, но ни один не подходит для сайтов с отметкой «Европа» (Gemini, Claude, OpenRouter). Попроси у провайдера сервер в Европе, например в Нидерландах.`; }
   else { v.className = 'verdict good';
-    v.innerHTML = `Работает <b>${alive.length}</b> из ${sv.length}. Для сайтов с отметкой «Европа» подходят <b>${eu.length}</b> — Svpn сам ведёт их туда.`; }
+    v.innerHTML = `Работает <b>${alive.length}</b> из ${sv.length}. Для сайтов с отметкой «Европа» подходят <b>${eu.length}</b>${st.pin && !st.pin.gone ? '' : ' — Svpn сам ведёт их туда'}.`; }
   const names = Object.fromEntries((st.services || []).map(x => [x.id, x.name]));
-  $('servers').innerHTML = sv.map(x => {
-    if (!x.checked) return `<div class="srv"><div class="nm">${esc(x.name)}</div><div class="meta">не проверен</div></div>`;
-    if (!x.alive) return `<div class="srv dead"><div class="nm">${esc(x.name)}</div><div class="meta">не отвечает</div></div>`;
+  // Что будет с выбранным сервером — словами
+  const p = st.pin, cur = p && sv.find(x => x.key === p.key), note = $('pinNote');
+  const no = cur && cur.alive ? Object.entries(cur.services || {}).filter(([, ok]) => !ok).map(([k]) => names[k] || k) : [];
+  const txt = !p ? '' : p.gone ? `Сервера «${p.name}» больше нет в подписке — пока работает «Авто».`
+    : p.lost ? `«${p.name}» сейчас не отвечает. Временно иду через другие серверы и вернусь на него, как только он оживёт.`
+    : no.length ? `Всё идёт через «${p.name}». Через него не открываются: ${no.join(', ')}.` : '';
+  note.hidden = !txt; note.textContent = txt;
+  const row = (key, on, cls, body) => `<button type="button" class="srv ${cls}" role="radio" aria-checked="${on}" data-server="${esc(key)}"><i class="dot"></i>${body}</button>`;
+  const auto = sv.length ? row('', !p || p.gone, '', '<div class="nm">Авто</div><div class="meta">самый быстрый из живых</div>') : '';
+  const html = auto + sv.map(x => {
+    const on = !!cur && x.key === cur.key;
+    if (!x.checked) return row(x.key, on, '', `<div class="nm">${esc(x.name)}</div><div class="meta">не проверен</div>`);
+    if (!x.alive) return row(x.key, on, 'dead', `<div class="nm">${esc(x.name)}</div><div class="meta">не отвечает</div>`);
     const tags = Object.entries(x.services || {}).map(([k, ok]) =>
       `<span class="tag ${ok ? 'yes' : 'no'}">${esc(names[k] || k)} ${ok ? '✓' : '✗'}</span>`).join('');
-    return `<div class="srv"><div class="nm">${esc(x.name)}</div>
+    return row(x.key, on, '', `<div class="nm">${esc(x.name)}</div>
       <div class="meta">${esc(x.country || '?')}${x.ping ? ', ' + x.ping + ' мс' : ''}</div>
-      <div class="svc">${x.strict_ok ? '<span class="tag eu">Европа</span>' : ''}${tags}</div></div>`;
+      <div class="svc">${x.strict_ok ? '<span class="tag eu">Европа</span>' : ''}${tags}</div>`);
   }).join('');
+  // перерисовываем только при изменениях, иначе щелчок может попасть на исчезнувшую строку
+  const box = $('servers');
+  if (box._html !== html) {
+    const f = box.contains(document.activeElement) ? document.activeElement.dataset.server : null;
+    box.innerHTML = box._html = html;
+    if (f !== null) [...box.children].find(b => b.dataset.server === f)?.focus();
+  }
 }
 
 function siteRow(s, i) {
@@ -848,7 +878,16 @@ $('ipad').onclick = () => act('ipad', {on: !S.settings.ipad});
 document.addEventListener('click', e => {
   const d = e.target.dataset;
   const pick = e.target.closest('[data-theme-pick]');
-  if (pick) { setTheme(pick.dataset.themePick); act('theme', {name: pick.dataset.themePick}); }
+  const srv = e.target.closest('[data-server]');
+  if (srv) {
+    if (srv.getAttribute('aria-checked') === 'true' && !(S.pin && S.pin.gone)) return;
+    const key = srv.dataset.server, x = (S.servers || []).find(v => v.key === key);
+    document.querySelectorAll('[data-server]').forEach(b => b.setAttribute('aria-checked', b === srv));
+    $('servers')._html = null;
+    toast(x ? `Переключаюсь на ${x.name}…` : 'Возвращаю «Авто»…');
+    act('server', {key}, x ? (S.settings.enabled ? `Всё идёт через ${x.name}` : 'Сервер выбран, включи Svpn') : 'Сервер снова выбирает Svpn');
+  }
+  else if (pick) { setTheme(pick.dataset.themePick); act('theme', {name: pick.dataset.themePick}); }
   else if (d.site !== undefined) act('site', {i: +d.site, on: !S.settings.sites[d.site].on});
   else if (d.geo !== undefined) act('site', {i: +d.geo, geo: !S.settings.sites[d.geo].geo});
   else if (d.app !== undefined) act('app', {i: +d.app, on: !S.settings.apps[d.app].on});
