@@ -5,7 +5,7 @@ Svpn — приложение для трея на Windows: пускает че�
 всё остальное идёт напрямую. Внутри — Xray (VPN-движок) и sing-box (перехватчик программ).
 
 ## Установить
-Скачай [`installer/Svpn-Setup-1.1.7.exe`](installer/Svpn-Setup-1.1.7.exe) и запусти.
+Скачай [`installer/Svpn-Setup-1.3.0.exe`](installer/Svpn-Setup-1.3.0.exe) и запусти.
 - Windows может предупредить «Система Windows защитила ваш компьютер» — установщик не подписан:
   «Подробнее» → «Выполнить в любом случае».
 - При первом запуске Windows спросит разрешение (издатель — Python Software Foundation) —
