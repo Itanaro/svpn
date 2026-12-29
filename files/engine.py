@@ -149,6 +149,9 @@ def default_settings():
         "ipad": False,
         "theme": "night",
         "glass": True,
+        # Сервер, выбранный вручную: ключ (node_key) и имя. Пусто — «Авто».
+        "server": "",
+        "server_name": "",
         # Готовые пункты списка, которые пользователь уже видел: новые пункты
         # из обновлений добавляются один раз, удалённые — не возвращаются.
         "known_sites": [x["name"] for x in default_sites()],
@@ -487,6 +490,28 @@ def node_key(ob):
     return hashlib.sha1(json.dumps(o, sort_keys=True).encode()).hexdigest()[:12]
 
 
+def node_tag(i):
+    """Имя сервера внутри Xray. Всегда две цифры: Xray ищет серверы по началу
+    имени, и «n1» захватил бы заодно n10, n11…"""
+    return f"n{i:02d}"
+
+
+def find_pinned(s, nodes):
+    """Номер сервера, выбранного вручную, или None («Авто» или его больше нет).
+
+    Провайдер может поменять у сервера ключи — тогда узнаём его по имени,
+    если такое имя в подписке одно."""
+    key, name = s.get("server"), s.get("server_name")
+    if not key:
+        return None
+    nodes = nodes[:MAX_NODES]
+    for i, (_, ob) in enumerate(nodes):
+        if node_key(ob) == key:
+            return i
+    same = [i for i, (n, _) in enumerate(nodes) if name and n == name]
+    return same[0] if len(same) == 1 else None
+
+
 def service_verdict(sid, status, body):
     """Пропускает ли сервис этот выход. status — HTTP-код, body — начало ответа."""
     low = (body or "").lower()
@@ -613,12 +638,15 @@ def speed_groups(nodes, speeds, now=None, max_age=6 * 3600):
 
 
 def build_xray(s, nodes, enabled=True, log_path=None, checks=None, sticky=None,
-               avoid=(), slow=(), fast=()):
+               avoid=(), slow=(), fast=(), pinned=None):
     """nodes — список (название, outbound) из всех подписок.
 
     enabled=False: Xray остаётся на тех же портах, но всё пускает напрямую,
     чтобы вручную настроенные программы (Гермес, Телеграм) не отвалились,
     когда Svpn выключен.
+
+    pinned — номер сервера, выбранного вручную: всё идёт через него, а пока он
+    не отвечает — по обычным правилам «Авто».
     """
     nodes = nodes[:MAX_NODES]
     cfg = {
@@ -659,13 +687,13 @@ def build_xray(s, nodes, enabled=True, log_path=None, checks=None, sticky=None,
     obs = []
     for i, (name, ob) in enumerate(nodes):
         ob = copy.deepcopy(ob)
-        ob["tag"] = f"n{i}"
+        ob["tag"] = node_tag(i)
         obs.append(ob)
         # отдельный вход на каждый сервер — для проверок в окне «Серверы»
         cfg["inbounds"].append({"tag": f"t{i}", "port": TEST_PORT_BASE + i,
                                 "listen": "127.0.0.1", "protocol": "http",
                                 "settings": {"allowTransparent": False}})
-        rules.append({"type": "field", "inboundTag": [f"t{i}"], "outboundTag": f"n{i}"})
+        rules.append({"type": "field", "inboundTag": [f"t{i}"], "outboundTag": node_tag(i)})
     rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"})
     cfg["outbounds"] = obs + [{"tag": "direct", "protocol": "freedom"},
                               {"tag": "block", "protocol": "blackhole"}]
@@ -683,9 +711,9 @@ def build_xray(s, nodes, enabled=True, log_path=None, checks=None, sticky=None,
         geo_i = [i for i in geo_i if i not in slow] or geo_i
     # Для тяжёлых программ (Телеграм) — только серверы с хорошей скоростью.
     fast_i = [i for i in main_i if i in set(fast or ())] or main_i
-    main_sel = [f"n{i}" for i in main_i]
-    geo_sel = [f"n{i}" for i in geo_i]
-    fast_sel = [f"n{i}" for i in fast_i]
+    main_sel = [node_tag(i) for i in main_i]
+    geo_sel = [node_tag(i) for i in geo_i]
+    fast_sel = [node_tag(i) for i in fast_i]
     cfg["observatory"] = {"subjectSelector": sorted(set(main_sel + geo_sel + fast_sel)),
                           "probeURL": PROBE_URL, "probeInterval": "30s",
                           "enableConcurrency": True}
@@ -693,25 +721,48 @@ def build_xray(s, nodes, enabled=True, log_path=None, checks=None, sticky=None,
         {"tag": "auto", "selector": main_sel, "strategy": {"type": "leastPing"}})
     cfg["routing"]["balancers"].append(
         {"tag": "fast", "selector": fast_sel, "strategy": {"type": "leastPing"}})
-    rules.append({"type": "field", "inboundTag": ["fast-in"], "balancerTag": "fast"})
     st_domains = sticky_domains(s)
+    fast_in = ["fast-in"]
+    if pinned is not None and 0 <= pinned < len(nodes):
+        # Всё — через выбранный сервер. Xray сам раз в 30 секунд проверяет, жив ли
+        # он; если нет, соединение по «петле» (loopback) возвращается в правила
+        # ниже, то есть идёт как в «Авто». Ожил — всё само вернётся на него.
+        pin_tag = node_tag(pinned)
+        if st_domains:
+            rules.append({"type": "field", "network": "udp", "port": "443",
+                          "domain": ["domain:" + d for d in st_domains],
+                          "outboundTag": "block"})
+        for bal, inbound, lost in (("pin", ["http-in", "socks-in", "ipad-in"], "lost"),
+                                   ("pin-fast", ["fast-in"], "lost-fast")):
+            cfg["outbounds"].append({"tag": "to-" + lost, "protocol": "loopback",
+                                     "settings": {"inboundTag": lost}})
+            cfg["routing"]["balancers"].append(
+                {"tag": bal, "selector": [pin_tag], "fallbackTag": "to-" + lost,
+                 "strategy": {"type": "leastPing"}})
+            rules.append({"type": "field", "inboundTag": inbound, "balancerTag": bal})
+        cfg["observatory"]["subjectSelector"] = sorted(
+            set(cfg["observatory"]["subjectSelector"]) | {pin_tag})
+        # Пока Xray после запуска ещё никого не проверил, он берёт первый в списке.
+        cfg["outbounds"].sort(key=lambda o: o["tag"] != pin_tag)
+        fast_in.append("lost-fast")
+    rules.append({"type": "field", "inboundTag": fast_in, "balancerTag": "fast"})
     if sticky is not None and 0 <= sticky < len(nodes) and st_domains:
         doms = ["domain:" + d for d in st_domains]
         # быстрый способ связи (QUIC) многие серверы не пропускают — сразу
         # отказываем, чтобы плеер не ждал, а шёл обычным путём
         rules.append({"type": "field", "network": "udp", "port": "443",
                       "domain": doms, "outboundTag": "block"})
-        rules.append({"type": "field", "domain": doms, "outboundTag": f"n{sticky}"})
+        rules.append({"type": "field", "domain": doms, "outboundTag": node_tag(sticky)})
     gw_domains = [d for d in active_domains(s) if d in GEMINI_WEB_DOMAINS]
     gw_i = [i for i in pick_gemini_web(nodes, checks) if i not in avoid] \
         or pick_gemini_web(nodes, checks)
     gw_i = [i for i in gw_i if i not in set(slow or ())] or gw_i
     if gw_domains and gw_i:
         cfg["routing"]["balancers"].append(
-            {"tag": "gweb", "selector": [f"n{i}" for i in gw_i],
+            {"tag": "gweb", "selector": [node_tag(i) for i in gw_i],
              "strategy": {"type": "leastPing"}})
         cfg["observatory"]["subjectSelector"] = sorted(
-            set(cfg["observatory"]["subjectSelector"]) | {f"n{i}" for i in gw_i})
+            set(cfg["observatory"]["subjectSelector"]) | {node_tag(i) for i in gw_i})
         rules.append({"type": "field",
                       "domain": ["domain:" + d for d in gw_domains],
                       "balancerTag": "gweb"})

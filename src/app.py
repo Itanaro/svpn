@@ -63,7 +63,7 @@ TASK = "Svpn Interceptor"
 # При включении компьютера и входе в Windows гасит перехватчик, если он «проснулся» сам
 # (быстрый запуск Windows): без Svpn он вёл бы программы в пустоту. Svpn потом запустит его сам.
 CLEANUP_TASK = "Svpn Cleanup"
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 # Канал обновлений: файлы в репозитории Itanaro/svpn на GitHub (как у Проявки).
 UPDATE_URL = "https://raw.githubusercontent.com/Itanaro/svpn/main/manifest.json"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -402,6 +402,8 @@ class Svpn:
         self.sticky_fails = 0
         self.node_bad = {}          # ключ сервера → до какого времени не берём
         self.strikes = {}           # ключ сервера → [сколько раз сбоил, когда последний]
+        self.pin_fails = 0          # сколько проверок подряд молчит выбранный сервер
+        self.pin_lost = False       # выбранный сервер лежит, временно идём через другие
         self.fail_since = 0
         self.speed_busy = False     # идёт замер скорости для YouTube
         self.speed_round = 0
@@ -501,7 +503,11 @@ class Svpn:
         si = E.pick_sticky(nodes, self.checks, self.sticky,
                            set(self.sticky_bad) | set(self.node_bad))
         new_key = E.node_key(nodes[si][1]) if si is not None else None
-        if new_key != self.sticky and si is not None:
+        pin = E.find_pinned(self.s, nodes)
+        if pin is not None and E.node_key(nodes[pin][1]) != self.s["server"]:
+            self.s["server"] = E.node_key(nodes[pin][1])      # провайдер сменил ключи
+            self.save()
+        if new_key != self.sticky and si is not None and pin is None:
             log(f"YouTube держу на одном сервере: {nodes[si][0]}")
         self.sticky, self.sticky_fails = new_key, 0
         slow, fast = E.speed_groups(nodes, self.speeds)
@@ -509,7 +515,7 @@ class Svpn:
                            {E.node_key(nodes[i][1]) for i in fast})
         x = E.build_xray(self.s, nodes, enabled=on,
                          log_path=XRAY_LOG, checks=self.checks, sticky=si,
-                         avoid=avoid, slow=slow, fast=fast)
+                         avoid=avoid, slow=slow, fast=fast, pinned=pin)
         sb = E.build_singbox(self.s, log_path=SB_LOG)
         changed = []
         for path, cfg in ((XRAY_CFG, x), (SB_CFG, sb)):
@@ -811,13 +817,23 @@ class Svpn:
         out = []
         for name, ob in self.all_nodes():
             c = self.checks.get(E.node_key(ob))
-            row = {"name": name, "checked": c is not None}
+            row = {"name": name, "key": E.node_key(ob), "checked": c is not None}
             if c:
                 row.update(alive=c.get("alive", False), ping=c.get("ping"),
                            country=COUNTRIES.get(c.get("country", ""), c.get("country", "")),
                            services=c.get("services", {}), strict_ok=c.get("strict_ok", False))
             out.append(row)
         return out
+
+    def pin_state(self):
+        """Выбор сервера для окна: None — «Авто»."""
+        if not self.s.get("server"):
+            return None
+        nodes = self.all_nodes()
+        i = E.find_pinned(self.s, nodes)
+        return {"name": nodes[i][0] if i is not None else self.s.get("server_name", ""),
+                "key": E.node_key(nodes[i][1]) if i is not None else "",
+                "gone": i is None, "lost": self.pin_lost}
 
     def check_all(self):
         res = []
@@ -921,8 +937,11 @@ class Svpn:
             self.problem = ""
             if not process_running("sing-box.exe"):
                 self.interceptor(True)
-            self._watch_sticky()
-            if (not self.speed_busy and not self.checking
+            pinned = self._watch_pinned()
+            if not pinned:
+                self._watch_sticky()
+            # при ручном выборе скорость серверов ни на что не влияет — не меряем
+            if (not pinned and not self.speed_busy and not self.checking
                     and time.time() >= self.next_speed):
                 self.speed_busy = True
                 threading.Thread(target=self._speed_tune, daemon=True).start()
@@ -1003,7 +1022,9 @@ class Svpn:
             # Все отвечают — значит, на миг сбоил тот, через который шёл движок.
             # Движок берёт самый быстрый по пингу, его и считаем виноватым.
             alive = [i for i, ms in enumerate(res) if ms is not None]
-            if len(alive) > 1:
+            if E.find_pinned(self.s, nodes) is not None:
+                log("все серверы отвечают — перезапуск движка должен помочь")
+            elif len(alive) > 1:
                 i = min(alive, key=lambda j: res[j])
                 log("все серверы отвечают — на миг сбоил тот, через который шёл движок "
                     f"(самый быстрый — {nodes[i][0]}); " + self._bench(nodes[i]))
@@ -1032,6 +1053,32 @@ class Svpn:
         span = f"{minutes} мин" if minutes < 60 else f"{minutes // 60} ч"
         return (f"убираю {name} на {span}"
                 + (f" (сбоит {cnt}-й раз за 12 ч)" if cnt > 1 else ""))
+
+    def _watch_pinned(self):
+        """Выбранный вручную сервер жив? Трафик на запасные и обратно переводит
+        сам Xray, здесь только узнаём об этом для окна и журнала.
+        Возвращает True, если сервер выбран вручную."""
+        nodes = self.all_nodes()
+        i = E.find_pinned(self.s, nodes)
+        if i is None:
+            self.pin_fails, self.pin_lost = 0, False
+            return False
+        key = self.s["server"]
+        try:
+            ok = self.probe_via(f"http://127.0.0.1:{E.TEST_PORT_BASE + i}")[0] == 204
+        except Exception:
+            ok = False
+        if self.s["server"] != key:        # пока проверяли, выбрали другой
+            return True
+        self.pin_fails = 0 if ok else self.pin_fails + 1
+        lost = self.pin_fails >= 2
+        if lost != self.pin_lost:
+            self.pin_lost = lost
+            self.exit = ""                 # страна выхода поменялась — узнаем заново
+            log(f"выбранный сервер {nodes[i][0]} не отвечает — временно иду через другие"
+                if lost else f"выбранный сервер {nodes[i][0]} снова отвечает — вернулась на него")
+            self.on_change()
+        return True
 
     def _watch_sticky(self):
         """Сервер для YouTube жив? Два отказа подряд — переезжаем на другой."""
@@ -1164,6 +1211,7 @@ class Svpn:
             "settings": self.s, "health": self.health if self.s["enabled"] else "off",
             "problem": self.problem, "exit": self.exit, "autostart": autostart_get(),
             "servers": self.servers(), "checking": self.checking,
+            "pin": self.pin_state(),
             "services": [{"id": c["id"], "name": c["name"]} for c in E.SERVICE_CHECKS],
             "pac_url": f"http://{lan_ip()}:{E.IPAD_PAC_PORT}/ipad.pac",
             "log": list(_log[-60:]),
@@ -1589,6 +1637,14 @@ def handle_action(t, name, b):
                     raise ValueError("Нужен хотя бы один файл .exe")
                 a["exe"] = [f for f in files if "\\" not in f and "/" not in f]
                 a["paths"] = [f for f in files if "\\" in f or "/" in f]
+    elif name == "server":
+        key = b.get("key") or ""
+        node = next((n for n in t.all_nodes() if E.node_key(n[1]) == key), None)
+        if key and not node:
+            raise ValueError("Этого сервера уже нет в подписке")
+        s["server"], s["server_name"] = key, node[0] if node else ""
+        t.pin_fails, t.pin_lost, t.exit = 0, False, ""
+        log(f"сервер выбран вручную: {node[0]}" if node else "сервер снова выбирается сам")
     elif name == "subs":
         ok = lambda u: "://" in u
         s["subscriptions"] = {"main": [u.strip() for u in b.get("main", []) if ok(u)],

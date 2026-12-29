@@ -1,16 +1,16 @@
 {
- "version": "1.2.4",
- "notes": "Кнопка «Обновить» теперь есть прямо в блоке «Версия» в Настройках — не нужно листать наверх. Плюс из 1.2.3: Телеграм больше не качает «по капле» — медленные серверы убираются из выбора, Telegram идёт только через быстрые.",
+ "version": "1.3.0",
+ "notes": "Теперь можно самой выбрать сервер: Настройки → «Серверы», щёлкни нужный — и всё пойдёт через него. «Авто» возвращает как было. Если выбранный сервер упадёт, Svpn временно перейдёт на другой и сам вернётся.",
  "mandatory": false,
  "files": [
   {
    "path": "app.py",
-   "sha256": "80bb02494eb514e53a944ae2e94af6912d43b628dd0dbb1e72b0ca9d0be37575",
+   "sha256": "ea6920df9ec65f31107b452a3d83a31319f22c479972686a304c9c5a20cd78ac",
    "url": "https://raw.githubusercontent.com/Itanaro/svpn/main/files/app.py"
   },
   {
    "path": "engine.py",
-   "sha256": "b1ff8e119728857260f3de24fb5adb6df69e6b740839c030ffc2fdfdcf74fec0",
+   "sha256": "b3c02d760688e1f31dce2ab63e1b97357a96063a7154b21ed5670ab52731f9c3",
    "url": "https://raw.githubusercontent.com/Itanaro/svpn/main/files/engine.py"
   },
   {
@@ -40,7 +40,7 @@
   },
   {
    "path": "ui/index.html",
-   "sha256": "e1f3d515999799ebd24626814498d9f08747ac889218efd2f3b8a69a9ebdadc6",
+   "sha256": "be1e7cc48872ff78df882bdcf22d1871dd05eba788d1cf47703296db0607a98b",
    "url": "https://raw.githubusercontent.com/Itanaro/svpn/main/files/ui/index.html"
   },
   {
